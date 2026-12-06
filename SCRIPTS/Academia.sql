@@ -108,6 +108,11 @@ CREATE TABLE grupoDia(
 );
 go
 
+CREATE TABLE DiaSemana (
+    id_dia  TINYINT NOT NULL CONSTRAINT PK_DiaSemana PRIMARY KEY,
+    Nombre NVARCHAR(10) NOT NULL CONSTRAINT UQ_DiaSemana_Nombre UNIQUE
+);
+
 /* ---------------------------------------------------------------------
    3. PERSONAS
    --------------------------------------------------------------------- */
