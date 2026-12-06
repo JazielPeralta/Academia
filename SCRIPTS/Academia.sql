@@ -372,4 +372,148 @@ WHERE m.estado = N'Activa'
 	AND v.Restantes = 1;
 GO
 
+/* ---------------------------------------------------------------------
+   8. TRIGGERS (reglas que un CHECK no puede validar entre tablas)
+   --------------------------------------------------------------------- */
 
+CREATE OR ALTER TRIGGER TRG_matricula_capacidad ON matricula
+AFTER INSERT, UPDATE
+AS
+BEGIN
+	SET NOCOUNT ON;
+	IF EXISTS (
+		SELECT 1
+		FROM grupo g
+		WHERE g.id_grupo IN (SELECT id_grupo FROM inserted)
+			AND (SELECT COUNT(DISTINCT m.id_alumno)
+				FROM matricula m
+				WHERE m.id_grupo = g.id_grupo
+					AND m.estado IN (N'Pendiente', N'Activa')) > g.capacidad
+	)
+	BEGIN
+		ROLLBACK TRANSACTION;
+		THROW 50001, N'El grupo alcanzó su capacidad maxima.', 1;
+	END
+END;
+GO
+
+--8.2 Al registrar el pago la matricula pendiente pasa a activa
+CREATE OR ALTER TRIGGER TRG_comprobante_activar ON comprobantePago
+AFTER INSERT
+AS
+BEGIN
+	SET NOCOUNT ON;
+	UPDATE m
+		SET estado = N'Activa'
+	FROM matricula m
+	JOIN inserted i ON i.id_matricula = m.id_matricula
+	WHERE m.estado = N'Pendiente';
+END;
+GO
+
+-- 8.3 Sesion: la fecha debe ser un dia del grupo y el profesor debe tener turno
+CREATE OR ALTER TRIGGER TRG_sesion_validar ON sesion
+AFTER INSERT, UPDATE
+AS
+BEGIN
+	SET NOCOUNT ON;
+
+	IF EXISTS (
+		SELECT 1
+		FROM inserted i
+		WHERE NOT EXISTS (SELECT 1 FROM grupoDia gd
+							WHERE gd.id_grupo = i.id_grupo
+							AND gd.dia = dbo.fn_DiaISO(i.fecha))
+	)
+	BEGIN 
+		ROLLBACK TRANSACTION;
+		THROW 50010, N'La fecha de la sesion no corresponde a un dia del grupo', 1;
+	END
+
+	IF EXISTS (
+		SELECT 1
+		FROM inserted i
+		JOIN grupo g ON g.id_grupo = i.id_grupo
+		WHERE i.id_trabajador IS NOT NULL
+			AND NOT EXISTS (SELECT 1 FROM trabajadorTurno t
+							WHERE t.id_trabajador = i.id_trabajador
+							AND t.id_sede = g.id_sede
+							AND t.id_franja = g.id_franja
+							AND t.dia = dbo.fn_DiaISO(i.fecha))
+	)
+	BEGIN
+		ROLLBACK TRANSACTION;
+		THROW 50011, N'El profesor no tiene turno en esa sede, horario y dia', 1;
+	END
+END;
+GO
+
+-- 8.4 Asistencia: valida reglas y actualiza estados
+CREATE OR ALTER TRIGGER TRG_asistencia_validar ON asistencia
+AFTER INSERT
+AS
+BEGIN
+	SET NOCOUNT ON;
+
+	-- (a) Solo se registra asistencia a matriculas Activas
+	IF EXISTS (SELECT 1 FROM inserted i
+				JOIN matricula m ON m.id_matricula = i.id_matricula
+				WHERE m.estado <> N'Activa')
+	BEGIN
+		ROLLBACK TRANSACTION;
+		THROW 50020, N'Solo se puede registrar asistencia a matriculas Activas.', 1;
+	END
+
+	-- (b) Si el alumno tiene varias matriculas Activas en el grupo, se descuenta de la mas antigua
+	IF EXISTS (SELECT 1
+				FROM inserted i
+				JOIN matricula m ON m.id_matricula = i.id_matricula
+				JOIN matricula o ON o.id_alumno = m.id_alumno
+								AND o.id_grupo = m.id_grupo
+								AND o.estado = N'Activa'
+								AND (o.fecha_matricula < m.fecha_matricula
+								OR (o.fecha_matricula = m.fecha_matricula AND o.id_matricula < m.id_matricula)))
+	BEGIN 
+		ROLLBACK TRANSACTION;
+		THROW 50021, N'La asistencia debe descontarse de la matricula Activa mas antigua.', 1;
+	END
+
+	-- (c) No se pueden usar mas clases de las contratadas
+	IF EXISTS (SELECT 1
+				FROM VW_clasesRestantes v
+				WHERE v.id_matricula IN (SELECT id_matricula FROM inserted where id_matricula IS NOT NULL)
+				AND v.Restantes < 0)
+	BEGIN
+		ROLLBACK TRANSACTION;
+		THROW 50022, N'La matricula no tiene clases disponibles.', 1;
+	END
+
+	-- (d) La clase de prueba debe estar Programada y ser de esta misma sesion
+	IF EXISTS (SELECT 1
+				FROM inserted i 
+				JOIN clasePrueba cp ON cp.id_clase_prueba = i.id_clase_prueba
+				WHERE cp.estado <> N'Programada'
+				OR cp.id_sesion <> i.id_sesion)
+	BEGIN
+		ROLLBACK TRANSACTION;
+		THROW 50023, N'La clase de prueba debe estar Programada y corresponder a esta sesion.', 1;
+	END;
+
+	-- Actualizacion de estados
+	UPDATE m
+		SET estado = N'Finalizada'
+	FROM matricula m
+	JOIN VW_clasesRestantes v ON v.id_matricula = m.id_matricula
+	WHERE m.id_matricula IN (SELECT id_matricula FROM inserted WHERE id_matricula IS NOT NULL)
+	AND m.estado = N'Activa'
+	AND v.Restantes = 0;
+
+	UPDATE cp
+		SET estado = N'Finalizada'
+		FROM clasePrueba cp
+		JOIN inserted i ON i.id_clase_prueba = cp.id_clase_prueba;
+END;
+GO
+
+PRINT N'Esquema de AcademiaDB creado correctamente.';
+GO
